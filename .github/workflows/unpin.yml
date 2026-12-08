@@ -16,6 +16,7 @@ jobs:
     # must grant it even though we never set create_release=true here.
     permissions:
       contents: write
+      id-token: write
     uses: unpins/action-build/.github/workflows/build.yml@main
     with:
       package_name: 'unpin'
