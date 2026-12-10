@@ -49,7 +49,20 @@
         "mandoc-sys-0.1.0" = "sha256-kT08yCfj44rJqKUFtYTtHr9Jzo2x//4qefvXZnRSfsI=";
       };
 
-      mkUnpin = { rustPlatform, env ? {}, auditable ? true }:
+      # Its own component in `unpin license`: a Cargo.lock does not say enough to
+      # list a git crate's source.
+      mandocSysRow = pkgs: {
+        pname = "mandoc-sys";
+        version = "0.1.0";
+        license = [ "MIT" "ISC" ]; # the binding; mandoc
+        src = pkgs.buildPackages.fetchgit {
+          url = "https://github.com/unpins/mandoc-sys";
+          rev = (nixpkgs.lib.importTOML ./Cargo.toml).dependencies.mandoc-sys.rev;
+          hash = cargoLockOutputHashes."mandoc-sys-0.1.0";
+        };
+      };
+
+      mkUnpin = pkgs: { rustPlatform, env ? {}, auditable ? true }:
         (rustPlatform.buildRustPackage {
           pname = "unpin";
           inherit version src auditable env;
@@ -58,23 +71,26 @@
             outputHashes = cargoLockOutputHashes;
           };
           doCheck = false;
+          passthru.unpinComponents = [ (mandocSysRow pkgs) ];
+          meta.license = nixpkgs.lib.licenses.mit;
         }).overrideAttrs (_: { stripAllList = [ "bin" ]; });
 
-      # Embed unpin's own man page (`unpin.1`, hand-authored at the repo root)
-      # as the standard `unpin/man/unpin.1` metadata-overlay entry, exactly the
-      # way every catalog package gets its man embedded. `withMan` harvests
-      # from a share/man tree, so wrap the single roff file in that layout.
-      # Applied outermost (after withDnsFallback): it only appends a postFixup,
-      # so the link-flag surgery underneath is untouched. A plain
-      # `cargo install` build carries no overlay — `unpin man unpin` then
-      # reports no embedded manual, which is the accepted trade-off for
-      # out-of-ecosystem builds.
+      # What every catalog binary carries, appended to the finished build:
+      # unpin's own man page (`unpin.1`, hand-authored at the repo root), the
+      # license texts and the source list. A plain `cargo install` build has none
+      # of it, and `unpin man unpin` then reports no embedded manual.
       unpinManRoot = pkgs: pkgs.buildPackages.runCommand "unpin-man-src" { } ''
         mkdir -p $out/share/man/man1
         cp ${./unpin.1} $out/share/man/man1/unpin.1
       '';
-      withUnpinMan = pkgs: drv:
-        ulib.withMan pkgs { primary = "unpin"; manRoot = unpinManRoot pkgs; } drv;
+      embed = pkgs: drv:
+        ulib.unpinEmbedWrap pkgs {
+          primary = "unpin";
+          manRoot = unpinManRoot pkgs;
+          licenses = ulib.licenseTree pkgs "unpin" [ drv ];
+          # Already stripped by its own build.
+          stripCmd = ":";
+        } drv;
 
       # Linux (every arch) and Windows: nix-lib's engine Rust route — prebuilt
       # rustc, the C deps (ring, xz, mandoc-sys) compiled and the binary linked
@@ -85,12 +101,14 @@
       # emits the libc getaddrinfo symbol, so the `--wrap` reroutes it just
       # like in C.
       engineUnpin = pkgs: windows:
-        withUnpinMan (if windows then pkgs.pkgsCross.mingwW64 else pkgs.pkgsStatic)
+        embed (if windows then pkgs.pkgsCross.mingwW64 else pkgs.pkgsStatic)
           (ulib.mkEngineRust pkgs {
             inherit windows version src;
             pname = "unpin";
             bins = [ "unpin" ];
             dnsFallback = true;
+            passthru.unpinComponents = [ (mandocSysRow pkgs) ];
+            meta.license = nixpkgs.lib.licenses.mit;
             cargoDeps = pkgs.buildPackages.rustPlatform.importCargoLock {
               lockFile = ./Cargo.lock;
               outputHashes = cargoLockOutputHashes;
@@ -101,8 +119,8 @@
         let pkgs = nixpkgsFor.${system}; in
         if pkgs.stdenv.hostPlatform.isLinux then engineUnpin pkgs false
         else
-          withUnpinMan pkgs.pkgsStatic
-            (ulib.withDnsFallback pkgs.pkgsStatic (mkUnpin {
+          embed pkgs.pkgsStatic
+            (ulib.withDnsFallback pkgs.pkgsStatic (mkUnpin pkgs {
               rustPlatform = pkgs.pkgsStatic.rustPlatform;
               env.RUSTFLAGS = "-C relocation-model=static";
             }));
@@ -125,8 +143,8 @@
       # x86_64-darwin builds get the fallback through nativeUnpin's pkgsStatic.
       darwinX86Unpin =
         let cross = nixpkgsFor.aarch64-darwin.pkgsCross.x86_64-darwin; in
-        withUnpinMan cross (ulib.withDnsFallback cross
-        ((mkUnpin { rustPlatform = cross.rustPlatform; }).overrideAttrs (old: {
+        embed cross (ulib.withDnsFallback cross
+        ((mkUnpin cross { rustPlatform = cross.rustPlatform; }).overrideAttrs (old: {
           buildInputs = [ cross.pkgsStatic.libiconv ] ++ (old.buildInputs or [ ]);
           # buildInputs above only covers the target (x86_64) link. In this
           # arm→x86 cross the proc-macros are compiled for the BUILD host

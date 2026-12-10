@@ -467,6 +467,83 @@ pub(super) fn finalize_primary_row(
     }
 }
 
+/// Download the release asset of `spec` into `dir`, without installing it, and
+/// check it against the release's SHA-256; a release without one is refused.
+/// `target` (`<arch>-<os>`, as in the catalog's asset names) picks another
+/// platform's asset instead of this machine's. Returns the binary and the tag.
+pub(crate) fn fetch_binary(
+    ctx: &Ctx,
+    spec: &Spec,
+    target: Option<&str>,
+    dir: &Path,
+) -> Result<(PathBuf, String), String> {
+    let release = fetch_release(ctx, spec)?;
+    let asset = match target {
+        None => pick_asset(
+            &release.assets,
+            &spec.name,
+            &spec.display(),
+            false,
+            ctx.verbose,
+        )?,
+        Some(t) => target_asset(&release.assets, t).ok_or_else(|| {
+            let have: Vec<&str> = release
+                .assets
+                .iter()
+                .filter_map(|a| asset_target(&a.name))
+                .collect();
+            format!(
+                "{} {} has no `{t}` build\n     available: {}",
+                spec.display(),
+                release.tag_name,
+                have.join(", ")
+            )
+        })?,
+    };
+    let url = find_checksum_url(&release.assets, &asset.name)
+        .ok_or_else(|| format!("{}: no SHA-256 published", asset.name))?;
+    let expected = fetch_expected_sha256(ctx, &url)?;
+    eprintln!(
+        "downloading {}  ({})",
+        asset.name,
+        progress::human_bytes(asset.size)
+    );
+    let stream =
+        github::download_stream_into(ctx, &asset.browser_download_url, Arc::new(github::NoopSink))?;
+    let mut hashing = HashingReader::new(stream);
+    archive::extract(&asset.name, &mut hashing, dir)?;
+    io::copy(&mut hashing, &mut io::sink()).map_err(|e| format!("read {}: {e}", asset.name))?;
+    let got = hashing.finalize_hex();
+    if !got.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "checksum mismatch for {}: expected {expected}, got {got}",
+            asset.name
+        ));
+    }
+    let bin = binaries_primary_first(dir, &spec.name)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{}: no binary in it", asset.name))?;
+    Ok((bin, release.tag_name))
+}
+
+/// The `<arch>-<os>` of a catalog asset name (`bzip2-1.0.8-2-x86_64-linux.zst`,
+/// `…-x86_64-windows.exe.zst`); `None` for a checksum or another name.
+fn asset_target(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".zst")?;
+    let stem = stem.strip_suffix(".exe").unwrap_or(stem);
+    let os = stem.rfind('-')?;
+    let arch = stem[..os].rfind('-')?;
+    Some(&stem[arch + 1..])
+}
+
+fn target_asset<'a>(assets: &'a [Asset], target: &str) -> Option<&'a Asset> {
+    let t = target.to_ascii_lowercase();
+    assets
+        .iter()
+        .find(|a| asset_target(&a.name.to_ascii_lowercase()) == Some(&t[..]))
+}
+
 struct HashingReader<R> {
     inner: R,
     hasher: sha2::Sha256,
@@ -1206,6 +1283,19 @@ fn finalize_errors(errors: Vec<String>, rows_shown: bool) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_target_reads_arch_and_os() {
+        assert_eq!(
+            asset_target("bzip2-1.0.8-2-x86_64-linux.zst"),
+            Some("x86_64-linux")
+        );
+        assert_eq!(
+            asset_target("bzip2-1.0.8-2-x86_64-windows.exe.zst"),
+            Some("x86_64-windows")
+        );
+        assert_eq!(asset_target("bzip2-1.0.8-2-x86_64-linux.zst.sha256"), None);
+    }
 
     /// A `.part` tree holding `bin/<name>` with `bytes`, made executable.
     fn part_with(dir: &Path, name: &str, bytes: &[u8]) {

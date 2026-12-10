@@ -23,6 +23,7 @@ mod render;
 mod readurl;
 mod setup;
 mod sigint;
+mod source;
 mod sqfs;
 
 // The palette help.rs mirrors for the hand-written parts: section headers
@@ -53,6 +54,10 @@ enum Cmd {
     Info(InfoCmd),
     /// Show a program's manual page, rendered and paged. With no package, shows unpin's own manual.
     Man(ManCmd),
+    /// Show the licenses of everything a program is made of, paged. With no package, shows unpin's own.
+    License(LicenseCmd),
+    /// List the source code of everything a program is made of, or download it.
+    Source(SourceCmd),
     /// Render a program's README in your terminal, paged. Accepts a catalog name or owner/repo.
     Readme(ReadmeCmd),
     /// Remove dangling links and unused version dirs from the unpin cache.
@@ -79,6 +84,8 @@ impl Cmd {
             Cmd::List => install::list(paths).map(|()| 0),
             Cmd::Info(c) => c.run(paths).map(|()| 0),
             Cmd::Man(c) => c.run(paths).map(|()| 0),
+            Cmd::License(c) => c.run(paths).map(|()| 0),
+            Cmd::Source(c) => c.run(paths).map(|()| 0),
             Cmd::Readme(c) => c.run(paths).map(|()| 0),
             Cmd::Clean(c) => c.run(paths).map(|()| 0),
             Cmd::Run(c) => c.run(paths),
@@ -211,6 +218,52 @@ impl ManCmd {
         let pkg = self.pkg.as_deref().unwrap_or("unpin");
         let page = self.page.as_deref().unwrap_or(pkg);
         render::man(paths, pkg, page)
+    }
+}
+
+#[derive(Args, Debug)]
+struct LicenseCmd {
+    /// name[@version], or the path of a binary; omit for unpin's own licenses
+    #[arg(value_name = "PKG")]
+    pkg: Option<String>,
+    /// only this component (e.g. `license ffmpeg x264`)
+    #[arg(value_name = "COMPONENT")]
+    component: Option<String>,
+}
+
+impl LicenseCmd {
+    fn run(self, paths: &platform::Paths) -> Result<(), String> {
+        let pkg = self.pkg.as_deref().unwrap_or("unpin");
+        render::license(paths, pkg, self.component.as_deref())
+    }
+}
+
+#[derive(Args, Debug)]
+struct SourceCmd {
+    /// name[@version], or the path of a binary; omit for unpin's own source
+    #[arg(value_name = "PKG")]
+    pkg: Option<String>,
+    /// download this component into `<PKG>-source` (e.g. `source ffmpeg x264`)
+    #[arg(value_name = "COMPONENT")]
+    component: Option<String>,
+    /// Download every component
+    #[arg(long, conflicts_with = "component")]
+    all: bool,
+    /// Another platform's build, as in the release's file names (e.g. `x86_64-windows`)
+    #[arg(long, value_name = "ARCH-OS")]
+    target: Option<String>,
+}
+
+impl SourceCmd {
+    fn run(self, paths: &platform::Paths) -> Result<(), String> {
+        let pkg = self.pkg.as_deref().unwrap_or("unpin");
+        source::source(
+            paths,
+            pkg,
+            self.component.as_deref(),
+            self.all,
+            self.target.as_deref(),
+        )
     }
 }
 
@@ -396,6 +449,8 @@ const SUBCOMMANDS: &[&str] = &[
     "list",
     "info",
     "man",
+    "license",
+    "source",
     "readme",
     "clean",
     "run",

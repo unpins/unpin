@@ -78,6 +78,25 @@ List installed packages.
 .BI info " PKG..."
 Show details about one or more packages, installed or remote.
 .TP
+.BI license " [PKG [COMPONENT]]"
+Show the licenses of everything a program is made of, or of one component.
+.I PKG
+is an installed package, a release
+.RI ( NAME @ VERSION ,
+read without installing it) or the path of a binary.
+.TP
+.BI source " [PKG [COMPONENT]]"
+List the source code of everything a program is made of. With a
+.I COMPONENT
+(or
+.B \-\-all
+for every one), download it into
+.IR PKG \-source
+in the current directory.
+.B \-\-target
+.I ARCH\-OS
+reads another platform's build of a release.
+.TP
 .B clean
 Remove dangling links and unused version directories from the unpin cache.
 .TP

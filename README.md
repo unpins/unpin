@@ -107,6 +107,10 @@ unpin uninstall [<name>...]  Uninstall packages (all but unpin if no names; --al
 unpin list                   List installed packages
 unpin info <name>...         Show details for packages (installed or not)
 unpin man [<name>] [page]    Render a program's embedded manual page, paged
+unpin license [<name>] [component]
+                             Show the licenses of everything in a program
+unpin source [<name>] [component]
+                             List a program's source code, or download it
 unpin readme [<name>]        Render a program's README, paged
 unpin clean                  Remove dangling links and unused versions
 unpin completion <shell>     Print a shell completion script

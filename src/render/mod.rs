@@ -24,9 +24,11 @@ use termimad::crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+pub mod license;
 pub mod man;
 pub mod readme;
 
+pub use license::license;
 pub use man::man;
 pub use readme::readme;
 

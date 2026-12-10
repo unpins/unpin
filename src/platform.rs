@@ -872,13 +872,8 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
 /// Windows codes were measured under contention on Windows 10 NTFS, not only
 /// with an indexer in the way.
 fn transient_open_error(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::NotFound {
-        return true;
-    }
-    #[cfg(windows)]
-    return matches!(e.raw_os_error(), Some(5 | 32));
-    #[cfg(not(windows))]
-    false
+    let pending = cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32));
+    e.kind() == io::ErrorKind::NotFound || pending
 }
 
 /// How long a transient open error is retried before it is reported.
