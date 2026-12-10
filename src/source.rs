@@ -18,15 +18,16 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::bundle;
-use crate::config::Config;
-use crate::http::{self, HttpClient};
+use crate::ctx::Ctx;
+use crate::http::HttpClient;
 use crate::install::HashingReader;
-use crate::platform::Paths;
 use crate::progress::human_bytes;
 use crate::sigint;
 
 const CACHE: &str = "https://cache.unpins.org";
 const ENTRY: &str = "unpin/sources";
+/// In each component's dir: `<sha256 of the NAR>\t<name>` of what was saved.
+const HASHES: &str = ".unpin-hashes";
 
 #[derive(Debug, PartialEq)]
 struct Item {
@@ -46,13 +47,13 @@ struct Component {
 /// List the source of `pkg`; with a component or `all`, download it into
 /// `<name>-source/` in the current directory.
 pub fn source(
-    paths: &Paths,
+    ctx: &Ctx,
     pkg: &str,
     component: Option<&str>,
     all: bool,
     target: Option<&str>,
 ) -> Result<(), String> {
-    let subject = bundle::resolve(paths, pkg, target)?;
+    let subject = bundle::resolve(ctx, pkg, target)?;
     let list = subject
         .meta
         .as_ref()
@@ -74,12 +75,14 @@ pub fn source(
         return Ok(());
     }
     let dest = PathBuf::from(format!("{}-source", subject.name));
-    let http = http::default_client(Config::load(&paths.config).http_timeout());
     let mut missing = Vec::new();
+    let mut saved = 0;
     for part in &parts {
-        fetch(&*http, part, &dest, &mut missing)?;
+        saved += fetch(&*ctx.http, part, &dest, &mut missing)?;
     }
-    println!("saved in {}", dest.display());
+    if saved > 0 {
+        println!("saved in {}", dest.display());
+    }
     if missing.is_empty() {
         return Ok(());
     }
@@ -92,7 +95,7 @@ pub fn source(
 fn parse(list: &str) -> Result<Vec<Component>, String> {
     let bad = || "the embedded source list is damaged".to_string();
     let mut out: Vec<Component> = Vec::new();
-    for line in list.lines() {
+    for line in list.lines().filter(|l| !l.is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
         match f[..] {
             ["component", name, version] => out.push(Component {
@@ -114,20 +117,28 @@ fn parse(list: &str) -> Result<Vec<Component>, String> {
     Ok(out)
 }
 
-/// A name that is one plain path component on every system.
+/// A name that is one plain path component on every system: Windows also
+/// refuses device names (`nul`, `com1.txt`) and drops a trailing dot.
 fn safe(s: &str) -> String {
-    let s: String = s
+    let mut s: String = s
         .chars()
         .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' | '+' => c,
             _ => '_',
         })
         .collect();
-    if s.is_empty() || s.starts_with('.') {
-        format!("_{s}")
-    } else {
-        s
+    let stem = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if s.is_empty() || s.starts_with('.') || device {
+        s.insert(0, '_');
     }
+    if s.ends_with('.') {
+        s.push('_');
+    }
+    s
 }
 
 fn unhex(s: &str) -> Option<[u8; 32]> {
@@ -174,36 +185,42 @@ fn listing(parts: &[Component], pkg: &str) -> String {
     out
 }
 
-/// Save every item of `part` under `dest`. A file already there was complete
-/// when it got its name, so it is kept. One the cache lacks goes in `missing`;
-/// any other failure stops.
+/// Save every item of `part` under `dest`, and return how many are there. A
+/// file already there is kept if `HASHES` says it is this item: it was
+/// complete when it got its name. One the cache lacks goes in `missing`; any
+/// other failure stops.
 fn fetch(
     http: &dyn HttpClient,
     part: &Component,
     dest: &Path,
     missing: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let root = format!("{}-{}", part.name, part.version);
     let dir = dest.join(&root);
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let hashes = dir.join(HASHES);
+    let mut known = fs::read_to_string(&hashes).unwrap_or_default();
     let mut used = HashSet::new();
     let mut patches = 0;
+    let mut saved = 0;
     for item in &part.items {
         // Patches are numbered in the order they are applied.
-        let mut name = item.name.clone();
+        let mut base = item.name.clone();
         if item.patch {
             patches += 1;
-            name = format!("{patches:02}-{name}");
+            base = format!("{patches:02}-{base}");
         }
         // Two sources can share a name ("source", usually).
+        let mut name = base.clone();
         let mut n = 1;
         while !used.insert(name.to_lowercase()) {
             n += 1;
-            name = format!("{n}-{}", item.name);
+            name = format!("{n}-{base}");
         }
         let file = dir.join(&name);
         let tree = dir.join(format!("{name}.tar"));
-        if file.exists() || tree.exists() {
+        let line = format!("{}\t{name}", hex(&item.hash));
+        if (file.exists() || tree.exists()) && known.lines().any(|l| l == line) {
+            saved += 1;
             continue;
         }
         println!("{root}/{name}  {}", human_bytes(item.size));
@@ -217,19 +234,46 @@ fn fetch(
             Ok(s) => return Err(format!("{root}/{name}: HTTP {} from {url}", s.status())),
             Err(e) => return Err(format!("{root}/{name}: {e}")),
         };
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let part_file = dir.join(format!("{name}.part"));
         sigint::push_cleanup(&part_file);
-        let saved = save(stream, item, &root, &part_file).and_then(|is_tree| {
-            let to = if is_tree { &tree } else { &file };
-            fs::rename(&part_file, to).map_err(|e| e.to_string())
+        let result = sigint::InFlight::enter().and_then(|_flight| {
+            let is_tree = save(stream, item, &root, &part_file)?;
+            // What another program's build left under this name goes.
+            let (to, other) = if is_tree {
+                (&tree, &file)
+            } else {
+                (&file, &tree)
+            };
+            let _ = fs::remove_file(other);
+            fs::rename(&part_file, to).map_err(|e| e.to_string())?;
+            let tail = format!("\t{name}");
+            known =
+                known
+                    .lines()
+                    .filter(|l| !l.ends_with(&tail))
+                    .fold(String::new(), |mut k, l| {
+                        let _ = writeln!(k, "{l}");
+                        k
+                    });
+            let _ = writeln!(known, "{line}");
+            fs::write(&hashes, &known).map_err(|e| format!("{}: {e}", hashes.display()))
         });
-        if saved.is_err() {
+        if result.is_err() {
             let _ = fs::remove_file(&part_file);
         }
         sigint::pop_cleanup(&part_file);
-        saved.map_err(|e| format!("{root}/{name}: {e}"))?;
+        result.map_err(|e| format!("{root}/{name}: {e}"))?;
+        saved += 1;
     }
-    Ok(())
+    Ok(saved)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 /// Decompress the NAR of `item` into `to`. Returns whether it was a tree.
@@ -599,8 +643,23 @@ mod tests {
     fn list_names_are_plain_and_damage_is_an_error() {
         let h = "0".repeat(64);
         let c = parse(&format!("component\t../a\t1\nsource\tx/..\t5\t{h}\n")).unwrap();
-        assert_eq!((&c[0].name[..], &c[0].items[0].name[..]), ("_.._a", "x_.."));
+        assert_eq!(
+            (&c[0].name[..], &c[0].items[0].name[..]),
+            ("_.._a", "x_.._")
+        );
         assert!(parse("component\ta\t1\nsource\tx\t5\tzz\n").is_err());
         assert!(parse(&format!("source\tx\t5\t{h}\n")).is_err());
+        // nix-lib writes a lone newline when there is nothing.
+        assert!(parse("\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn windows_device_names_are_renamed() {
+        assert_eq!(safe("nul"), "_nul");
+        assert_eq!(safe("COM1.txt"), "_COM1.txt");
+        assert_eq!(safe("lpt9"), "_lpt9");
+        assert_eq!(safe("a."), "a._");
+        assert_eq!(safe("console"), "console");
+        assert_eq!(safe("com"), "com");
     }
 }

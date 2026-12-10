@@ -18,7 +18,7 @@ use std::fmt::Write;
 
 use super::{Reflow, page};
 use crate::bundle;
-use crate::platform::Paths;
+use crate::ctx::Ctx;
 
 const INDEX: &str = "unpin/licenses/index";
 const TEXTS: &str = "unpin/licenses/texts";
@@ -42,9 +42,9 @@ struct Component<'a> {
 
 /// Show the licenses in `pkg` (an installed package, or the path of a binary),
 /// all of them or only `component`'s.
-pub fn license(paths: &Paths, pkg: &str, component: Option<&str>) -> Result<(), String> {
+pub fn license(ctx: &Ctx, pkg: &str, component: Option<&str>) -> Result<(), String> {
     let none = || format!("`{pkg}` has no embedded licenses");
-    let meta = bundle::resolve(paths, pkg, None)?.meta.ok_or_else(none)?;
+    let meta = bundle::resolve(ctx, pkg, None)?.meta.ok_or_else(none)?;
     let index = clean(&meta.entry(INDEX).ok_or_else(none)?.data);
     let texts = &meta.entry(TEXTS).ok_or_else(none)?.data;
     let all = parse(&index);

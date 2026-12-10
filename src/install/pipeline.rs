@@ -525,10 +525,14 @@ pub(crate) fn fetch_binary(
     Ok((bin, release.tag_name))
 }
 
-/// The `<arch>-<os>` of a catalog asset name (`bzip2-1.0.8-2-x86_64-linux.zst`,
-/// `…-x86_64-windows.exe.zst`); `None` for a checksum or another name.
+/// The `<arch>-<os>` of an asset named the catalog's way
+/// (`bzip2-1.0.8-2-x86_64-linux.zst`, `…-x86_64-windows.exe.zst`, or an archive
+/// such as `…-x86_64-linux.tar.gz`); `None` for a checksum or another name.
 fn asset_target(name: &str) -> Option<&str> {
-    let stem = name.strip_suffix(".zst")?;
+    let stem = [".zst", ".gz", ".xz", ".bz2", ".zip", ".tgz"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))?;
+    let stem = stem.strip_suffix(".tar").unwrap_or(stem);
     let stem = stem.strip_suffix(".exe").unwrap_or(stem);
     let os = stem.rfind('-')?;
     let arch = stem[..os].rfind('-')?;
@@ -1294,6 +1298,10 @@ mod tests {
         assert_eq!(
             asset_target("bzip2-1.0.8-2-x86_64-windows.exe.zst"),
             Some("x86_64-windows")
+        );
+        assert_eq!(
+            asset_target("tool-1.0-aarch64-linux.tar.gz"),
+            Some("aarch64-linux")
         );
         assert_eq!(asset_target("bzip2-1.0.8-2-x86_64-linux.zst.sha256"), None);
     }

@@ -52,12 +52,12 @@ pub(crate) struct Subject {
     pub name: String,
 }
 
-/// The binary at the path `pkg`, an installed package, or, with a version or a
-/// target, or when it is not installed, the release's binary, downloaded and
-/// checked but not installed.
-pub(crate) fn resolve(paths: &Paths, pkg: &str, target: Option<&str>) -> Result<Subject, String> {
+/// The binary at the path `pkg` (one with a `/`, as `./jq`), an installed
+/// package, or, with a version or a target, or when it is not installed, the
+/// release's binary, downloaded and checked but not installed.
+pub(crate) fn resolve(ctx: &Ctx, pkg: &str, target: Option<&str>) -> Result<Subject, String> {
     let file = Path::new(pkg);
-    if file.is_file() {
+    if pkg.contains(['/', '\\']) && file.is_file() {
         if target.is_some() {
             return Err(format!("`{pkg}` is a file; --target takes a package name"));
         }
@@ -70,15 +70,14 @@ pub(crate) fn resolve(paths: &Paths, pkg: &str, target: Option<&str>) -> Result<
     let spec = install::parse_spec(pkg)?;
     let local = target.is_none()
         && spec.version.is_none()
-        && (pkg == "unpin" || install::is_installed(paths, pkg)?);
+        && (pkg == "unpin" || install::is_installed(&ctx.paths, pkg)?);
     let meta = if local {
-        read_bundle(paths, pkg)?
+        read_bundle(&ctx.paths, pkg)?
     } else {
-        let ctx = Ctx::new(false, paths.clone());
-        let dir = std::env::temp_dir().join(format!("unpin-meta-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = private_temp_dir()?;
         sigint::push_cleanup(&dir);
-        let meta = install::fetch_binary(&ctx, &spec, target, &dir).and_then(|(bin, tag)| {
+        let meta = sigint::InFlight::enter().and_then(|_flight| {
+            let (bin, tag) = install::fetch_binary(ctx, &spec, target, &dir)?;
             eprintln!("{} {tag}", spec.display());
             meta::read(&bin)
         });
@@ -90,6 +89,40 @@ pub(crate) fn resolve(paths: &Paths, pkg: &str, target: Option<&str>) -> Result<
         meta,
         name: spec.name,
     })
+}
+
+/// A new directory in the system's temp dir that only this user can enter.
+/// Created, never reused: a name someone else made first is skipped.
+fn private_temp_dir() -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    let builder = {
+        let mut b = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    // The temp dir is already the user's own.
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut last = None;
+    for n in 0..16u32 {
+        let dir = std::env::temp_dir().join(format!(
+            "unpin-meta-{}-{:x}",
+            std::process::id(),
+            seed.wrapping_add(n.into())
+        ));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "cannot create a temporary directory: {}",
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
 }
 
 /// The error for a component `pkg` does not have.

@@ -223,7 +223,10 @@ impl ManCmd {
 
 #[derive(Args, Debug)]
 struct LicenseCmd {
-    /// name[@version], or the path of a binary; omit for unpin's own licenses
+    /// Print every HTTP request
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+    /// name[@version], or the path of a binary (`./jq`); omit for unpin's own licenses
     #[arg(value_name = "PKG")]
     pkg: Option<String>,
     /// only this component (e.g. `license ffmpeg x264`)
@@ -234,13 +237,17 @@ struct LicenseCmd {
 impl LicenseCmd {
     fn run(self, paths: &platform::Paths) -> Result<(), String> {
         let pkg = self.pkg.as_deref().unwrap_or("unpin");
-        render::license(paths, pkg, self.component.as_deref())
+        let ctx = ctx::Ctx::new(self.verbose, paths.clone());
+        render::license(&ctx, pkg, self.component.as_deref())
     }
 }
 
 #[derive(Args, Debug)]
 struct SourceCmd {
-    /// name[@version], or the path of a binary; omit for unpin's own source
+    /// Print every HTTP request
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+    /// name[@version], or the path of a binary (`./jq`); omit for unpin's own source
     #[arg(value_name = "PKG")]
     pkg: Option<String>,
     /// download this component into `<PKG>-source` (e.g. `source ffmpeg x264`)
@@ -249,7 +256,7 @@ struct SourceCmd {
     /// Download every component
     #[arg(long, conflicts_with = "component")]
     all: bool,
-    /// Another platform's build, as in the release's file names (e.g. `x86_64-windows`)
+    /// Another platform's build, as in the catalog's file names (e.g. `x86_64-windows`)
     #[arg(long, value_name = "ARCH-OS")]
     target: Option<String>,
 }
@@ -257,8 +264,9 @@ struct SourceCmd {
 impl SourceCmd {
     fn run(self, paths: &platform::Paths) -> Result<(), String> {
         let pkg = self.pkg.as_deref().unwrap_or("unpin");
+        let ctx = ctx::Ctx::new(self.verbose, paths.clone());
         source::source(
-            paths,
+            &ctx,
             pkg,
             self.component.as_deref(),
             self.all,
