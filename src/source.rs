@@ -12,18 +12,15 @@
 //! extracted.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
-
-use sha2::Digest;
+use std::path::{Path, PathBuf};
 
 use crate::bundle;
 use crate::config::Config;
-use crate::ctx::Ctx;
 use crate::http::{self, HttpClient};
-use crate::install;
-use crate::meta::{self, Meta};
+use crate::install::HashingReader;
 use crate::platform::Paths;
 use crate::progress::human_bytes;
 use crate::sigint;
@@ -46,37 +43,6 @@ struct Component {
     items: Vec<Item>,
 }
 
-/// The embedded metadata of `pkg`: the binary at a path, an installed package,
-/// or, with a version or a target, or when it is not installed, the release's
-/// binary, downloaded and checked but not installed.
-pub fn embedded(paths: &Paths, pkg: &str, target: Option<&str>) -> Result<Option<Meta>, String> {
-    let file = Path::new(pkg);
-    if file.is_file() {
-        if target.is_some() {
-            return Err(format!("`{pkg}` is a file; --target takes a package name"));
-        }
-        return meta::read(file);
-    }
-    let spec = install::parse_spec(pkg)?;
-    let local = target.is_none()
-        && spec.version.is_none()
-        && (pkg == "unpin" || install::is_installed(paths, pkg)?);
-    if local {
-        return bundle::read_bundle(paths, pkg);
-    }
-    let ctx = Ctx::new(false, paths.clone());
-    let dir = std::env::temp_dir().join(format!("unpin-source-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    sigint::push_cleanup(&dir);
-    let meta = install::fetch_binary(&ctx, &spec, target, &dir).and_then(|(bin, tag)| {
-        eprintln!("{} {tag}", spec.display());
-        meta::read(&bin)
-    });
-    let _ = fs::remove_dir_all(&dir);
-    sigint::pop_cleanup(&dir);
-    meta
-}
-
 /// List the source of `pkg`; with a component or `all`, download it into
 /// `<name>-source/` in the current directory.
 pub fn source(
@@ -86,21 +52,19 @@ pub fn source(
     all: bool,
     target: Option<&str>,
 ) -> Result<(), String> {
-    let meta = embedded(paths, pkg, target)?;
-    let list = meta
+    let subject = bundle::resolve(paths, pkg, target)?;
+    let list = subject
+        .meta
         .as_ref()
         .and_then(|m| m.entry(ENTRY))
         .ok_or_else(|| format!("`{pkg}` has no embedded source list"))?;
     let mut parts = parse(&String::from_utf8_lossy(&list.data))?;
     if let Some(c) = component {
-        let names: Vec<String> = parts.iter().map(|p| p.name.clone()).collect();
-        parts.retain(|p| p.name == c);
-        if parts.is_empty() {
-            return Err(format!(
-                "`{pkg}` has no component named `{c}`\n     available: {}",
-                names.join(", ")
-            ));
+        if !parts.iter().any(|p| p.name == c) {
+            let names = parts.iter().map(|p| p.name.as_str());
+            return Err(bundle::no_component(pkg, c, names));
         }
+        parts.retain(|p| p.name == c);
     } else if !all {
         let cmd = match target {
             Some(t) => format!("{pkg} --target {t}"),
@@ -109,16 +73,7 @@ pub fn source(
         print!("{}", listing(&parts, &cmd));
         return Ok(());
     }
-    let file = Path::new(pkg);
-    let stem = if file.is_file() {
-        file.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        install::parse_spec(pkg)?.name
-    };
-    let dest = Path::new(&format!("{stem}-source")).to_path_buf();
+    let dest = PathBuf::from(format!("{}-source", subject.name));
     let http = http::default_client(Config::load(&paths.config).http_timeout());
     let mut missing = Vec::new();
     for part in &parts {
@@ -203,18 +158,19 @@ fn listing(parts: &[Component], pkg: &str) -> String {
     let mut out = String::new();
     let mut total = 0;
     for p in parts {
-        out.push_str(&format!("{} {}\n", p.name, p.version));
+        let _ = writeln!(out, "{} {}", p.name, p.version);
         for i in &p.items {
             total += i.size;
             let what = if i.patch { "  (patch)" } else { "" };
-            out.push_str(&format!("  {}  {}{what}\n", i.name, human_bytes(i.size)));
+            let _ = writeln!(out, "  {}  {}{what}", i.name, human_bytes(i.size));
         }
     }
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "\n{} in all, before compression. To download:\n  \
          unpin source {pkg} <component>\n  unpin source {pkg} --all\n",
         human_bytes(total)
-    ));
+    );
     out
 }
 
@@ -252,27 +208,21 @@ fn fetch(
         }
         println!("{root}/{name}  {}", human_bytes(item.size));
         let url = format!("{CACHE}/nar/{}.nar.zst", nix32(&item.hash));
-        let stream = http.get_streaming(&url, &[]);
-        if matches!(&stream, Ok(s) if s.status() == 404) {
-            missing.push(format!("{root}/{name}"));
-            continue;
-        }
+        let stream = match http.get_streaming(&url, &[]) {
+            Ok(s) if s.status() == 404 => {
+                missing.push(format!("{root}/{name}"));
+                continue;
+            }
+            Ok(s) if s.status() == 200 => s,
+            Ok(s) => return Err(format!("{root}/{name}: HTTP {} from {url}", s.status())),
+            Err(e) => return Err(format!("{root}/{name}: {e}")),
+        };
         let part_file = dir.join(format!("{name}.part"));
         sigint::push_cleanup(&part_file);
-        let saved = stream
-            .and_then(|s| match s.status() {
-                200 => Ok(s),
-                n => Err(format!("HTTP {n} from {url}")),
-            })
-            .and_then(|s| {
-                let nar = ruzstd::StreamingDecoder::new(s).map_err(|e| e.to_string())?;
-                let mut out = fs::File::create(&part_file).map_err(|e| e.to_string())?;
-                unpack(nar, item, &root, &mut out)
-            })
-            .and_then(|is_tree| {
-                let to = if is_tree { &tree } else { &file };
-                fs::rename(&part_file, to).map_err(|e| e.to_string())
-            });
+        let saved = save(stream, item, &root, &part_file).and_then(|is_tree| {
+            let to = if is_tree { &tree } else { &file };
+            fs::rename(&part_file, to).map_err(|e| e.to_string())
+        });
         if saved.is_err() {
             let _ = fs::remove_file(&part_file);
         }
@@ -282,14 +232,23 @@ fn fetch(
     Ok(())
 }
 
+/// Decompress the NAR of `item` into `to`. Returns whether it was a tree.
+fn save(stream: impl Read, item: &Item, root: &str, to: &Path) -> Result<bool, String> {
+    let nar = ruzstd::StreamingDecoder::new(stream).map_err(|e| e.to_string())?;
+    let out = fs::File::create(to).map_err(|e| e.to_string())?;
+    unpack(
+        nar,
+        item,
+        root,
+        &mut io::BufWriter::with_capacity(1 << 16, out),
+    )
+}
+
 /// Write the NAR of `item` to `out`: the bytes of a lone file, or a tar of a
 /// tree under `root`. Returns whether it was a tree. Fails unless the size and
 /// the hash are the ones embedded in the binary.
 fn unpack(nar: impl Read, item: &Item, root: &str, out: &mut impl Write) -> Result<bool, String> {
-    let mut nar = Nar {
-        inner: nar.take(item.size),
-        hasher: sha2::Sha256::new(),
-    };
+    let mut nar = Nar(HashingReader::new(nar.take(item.size)));
     let tree = nar.top(root, out).and_then(|tree| {
         // Whatever is left is hashed too, so it cannot go unnoticed.
         io::copy(&mut nar, &mut io::sink())?;
@@ -297,24 +256,18 @@ fn unpack(nar: impl Read, item: &Item, root: &str, out: &mut impl Write) -> Resu
         Ok(tree)
     });
     let tree = tree.map_err(|e| format!("bad archive: {e}"))?;
-    let got: [u8; 32] = nar.hasher.finalize().into();
-    if got != item.hash {
+    if nar.0.finalize() != item.hash {
         return Err("the download does not match the hash in the program".into());
     }
     Ok(tree)
 }
 
-struct Nar<R> {
-    inner: R,
-    hasher: sha2::Sha256,
-}
+/// A NAR being read, hashed as it goes.
+struct Nar<R>(HashingReader<R>);
 
 impl<R: Read> Read for Nar<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        sigint::check_io()?;
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
+        self.0.read(buf)
     }
 }
 
@@ -509,6 +462,7 @@ fn add<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     fn s(b: &[u8]) -> Vec<u8> {
         let mut v = (b.len() as u64).to_le_bytes().to_vec();

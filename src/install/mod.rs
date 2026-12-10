@@ -23,8 +23,8 @@ use linker::{
     walk_binary_candidates,
 };
 pub use pipeline::InstallOptions;
+pub(crate) use pipeline::{HashingReader, fetch_binary, remove_repo};
 use pipeline::{do_extract, finalize_primary_row, preflight_extract, run_pipeline_v2};
-pub(crate) use pipeline::{fetch_binary, remove_repo};
 use prompt::{PromptResult, plain_pick};
 use spec::validate_path_component;
 pub use spec::{Spec, parse_spec};

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 /// What the interrupt handler cleans up on the way out.
 enum Cleanup {
-    /// A `.part` extraction dir, removed.
+    /// A `.part` extraction dir or download file, removed.
     Dir(PathBuf),
     /// A lock this process holds, released by dropping it.
     Lock { id: u64, _lock: Box<dyn Send> },
@@ -102,7 +102,12 @@ pub fn foreground<T>(f: impl FnOnce() -> T) -> T {
 fn remove_dir_patiently(p: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
-        match std::fs::remove_dir_all(p) {
+        let removed = if p.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        };
+        match removed {
             Ok(()) => return true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
@@ -151,7 +156,7 @@ impl Drop for InFlight {
     }
 }
 
-/// Register a `.part` dir to remove if interrupted.
+/// Register a `.part` dir or file to remove if interrupted.
 pub fn push_cleanup(path: &Path) {
     lock_cleanup()
         .entries

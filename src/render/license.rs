@@ -14,10 +14,11 @@
 //! who modified it, and the acknowledgements some licenses ask for.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use super::{Reflow, page};
+use crate::bundle;
 use crate::platform::Paths;
-use crate::source;
 
 const INDEX: &str = "unpin/licenses/index";
 const TEXTS: &str = "unpin/licenses/texts";
@@ -42,9 +43,8 @@ struct Component<'a> {
 /// Show the licenses in `pkg` (an installed package, or the path of a binary),
 /// all of them or only `component`'s.
 pub fn license(paths: &Paths, pkg: &str, component: Option<&str>) -> Result<(), String> {
-    let meta = source::embedded(paths, pkg, None)?;
     let none = || format!("`{pkg}` has no embedded licenses");
-    let meta = meta.ok_or_else(none)?;
+    let meta = bundle::resolve(paths, pkg, None)?.meta.ok_or_else(none)?;
     let index = clean(&meta.entry(INDEX).ok_or_else(none)?.data);
     let texts = &meta.entry(TEXTS).ok_or_else(none)?.data;
     let all = parse(&index);
@@ -53,15 +53,15 @@ pub fn license(paths: &Paths, pkg: &str, component: Option<&str>) -> Result<(), 
         Some(c) => all.iter().filter(|x| x.name == c).collect(),
     };
     if shown.is_empty() {
-        let names: Vec<&str> = all.iter().map(|c| c.name).collect();
-        return Err(format!(
-            "`{pkg}` has no component named `{}`\n     available: {}",
+        let names = all.iter().map(|c| c.name);
+        return Err(bundle::no_component(
+            pkg,
             component.unwrap_or_default(),
-            names.join(", ")
+            names,
         ));
     }
     // One component alone is shown without what concerns the whole program.
-    let notice = component.is_none().then(|| notice(&index)).flatten();
+    let notice = notice(&index).filter(|_| component.is_none());
     page(&Plain(document(notice, &shown, texts)?));
     Ok(())
 }
@@ -120,30 +120,32 @@ fn document(
 ) -> Result<String, String> {
     let mut out = String::new();
     if let Some((at, len)) = notice {
-        out.push_str(&format!("{}\n\n", slice(texts, at, len)?.trim_end()));
+        let _ = write!(out, "{}\n\n", slice(texts, at, len)?.trim_end());
     }
     if shown.len() > 1 {
         out.push_str("This program contains:\n\n");
         for c in shown {
-            out.push_str(&format!("  {} {}  {}\n", c.name, c.version, c.spdx));
+            let _ = writeln!(out, "  {} {}  {}", c.name, c.version, c.spdx);
         }
         out.push('\n');
     }
-    let mut printed: HashMap<usize, String> = HashMap::new();
+    let rule = "=".repeat(72);
+    // Where each text was first printed: (component, file).
+    let mut printed: HashMap<usize, (&str, &str)> = HashMap::new();
     for c in shown {
-        let rule = "=".repeat(72);
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{rule}\n{} {}  {}\n{rule}\n\n",
             c.name, c.version, c.spdx
-        ));
+        );
         for &(at, len, file) in &c.texts {
-            if let Some(first) = printed.get(&at) {
-                out.push_str(&format!("--- {file}: same text as {first}\n\n"));
+            if let Some((name, first)) = printed.get(&at) {
+                let _ = write!(out, "--- {file}: same text as {name} {first}\n\n");
                 continue;
             }
             let body = slice(texts, at, len)?;
-            out.push_str(&format!("--- {file}\n\n{}\n\n", body.trim_end()));
-            printed.insert(at, format!("{} {file}", c.name));
+            let _ = write!(out, "--- {file}\n\n{}\n\n", body.trim_end());
+            printed.insert(at, (c.name, file));
         }
     }
     Ok(out)

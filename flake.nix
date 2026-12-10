@@ -51,19 +51,22 @@
 
       # Its own component in `unpin license`: a Cargo.lock does not say enough to
       # list a git crate's source.
-      mandocSysRow = pkgs: {
-        pname = "mandoc-sys";
-        version = "0.1.0";
-        license = [ "MIT" "ISC" ]; # the binding; mandoc
-        src = pkgs.buildPackages.fetchgit {
-          url = "https://github.com/unpins/mandoc-sys";
-          rev = (nixpkgs.lib.importTOML ./Cargo.toml).dependencies.mandoc-sys.rev;
-          hash = cargoLockOutputHashes."mandoc-sys-0.1.0";
-        };
+      licenseAttrs = pkgs: {
+        passthru.unpinComponents = [{
+          pname = "mandoc-sys";
+          version = "0.1.0";
+          license = [ "MIT" "ISC" ]; # the binding; mandoc
+          src = pkgs.buildPackages.fetchgit {
+            url = "https://github.com/unpins/mandoc-sys";
+            rev = (nixpkgs.lib.importTOML ./Cargo.toml).dependencies.mandoc-sys.rev;
+            hash = cargoLockOutputHashes."mandoc-sys-0.1.0";
+          };
+        }];
+        meta.license = nixpkgs.lib.licenses.mit;
       };
 
       mkUnpin = pkgs: { rustPlatform, env ? {}, auditable ? true }:
-        (rustPlatform.buildRustPackage {
+        (rustPlatform.buildRustPackage ({
           pname = "unpin";
           inherit version src auditable env;
           cargoLock = {
@@ -71,9 +74,7 @@
             outputHashes = cargoLockOutputHashes;
           };
           doCheck = false;
-          passthru.unpinComponents = [ (mandocSysRow pkgs) ];
-          meta.license = nixpkgs.lib.licenses.mit;
-        }).overrideAttrs (_: { stripAllList = [ "bin" ]; });
+        } // licenseAttrs pkgs)).overrideAttrs (_: { stripAllList = [ "bin" ]; });
 
       # What every catalog binary carries, appended to the finished build:
       # unpin's own man page (`unpin.1`, hand-authored at the repo root), the
@@ -102,18 +103,16 @@
       # like in C.
       engineUnpin = pkgs: windows:
         embed (if windows then pkgs.pkgsCross.mingwW64 else pkgs.pkgsStatic)
-          (ulib.mkEngineRust pkgs {
+          (ulib.mkEngineRust pkgs ({
             inherit windows version src;
             pname = "unpin";
             bins = [ "unpin" ];
             dnsFallback = true;
-            passthru.unpinComponents = [ (mandocSysRow pkgs) ];
-            meta.license = nixpkgs.lib.licenses.mit;
             cargoDeps = pkgs.buildPackages.rustPlatform.importCargoLock {
               lockFile = ./Cargo.lock;
               outputHashes = cargoLockOutputHashes;
             };
-          });
+          } // licenseAttrs pkgs));
 
       nativeUnpin = system:
         let pkgs = nixpkgsFor.${system}; in

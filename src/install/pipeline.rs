@@ -508,18 +508,16 @@ pub(crate) fn fetch_binary(
         asset.name,
         progress::human_bytes(asset.size)
     );
-    let stream =
-        github::download_stream_into(ctx, &asset.browser_download_url, Arc::new(github::NoopSink))?;
-    let mut hashing = HashingReader::new(stream);
-    archive::extract(&asset.name, &mut hashing, dir)?;
-    io::copy(&mut hashing, &mut io::sink()).map_err(|e| format!("read {}: {e}", asset.name))?;
-    let got = hashing.finalize_hex();
-    if !got.eq_ignore_ascii_case(&expected) {
-        return Err(format!(
-            "checksum mismatch for {}: expected {expected}, got {got}",
-            asset.name
-        ));
-    }
+    let sink: Arc<dyn ByteSink> = Arc::new(github::NoopSink);
+    download_extract_verify(
+        ctx,
+        &Ui::Plain,
+        &spec.name,
+        &sink,
+        asset,
+        Some(&expected),
+        dir,
+    )?;
     let bin = binaries_primary_first(dir, &spec.name)?
         .into_iter()
         .next()
@@ -544,23 +542,26 @@ fn target_asset<'a>(assets: &'a [Asset], target: &str) -> Option<&'a Asset> {
         .find(|a| asset_target(&a.name.to_ascii_lowercase()) == Some(&t[..]))
 }
 
-struct HashingReader<R> {
+/// A reader that hashes what goes through it, and stops once interrupted.
+pub(crate) struct HashingReader<R> {
     inner: R,
     hasher: sha2::Sha256,
 }
 impl<R: io::Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         use sha2::Digest;
         Self {
             inner,
             hasher: sha2::Sha256::new(),
         }
     }
-    fn finalize_hex(self) -> String {
+    pub(crate) fn finalize(self) -> [u8; 32] {
         use sha2::Digest;
-        let digest = self.hasher.finalize();
+        self.hasher.finalize().into()
+    }
+    fn finalize_hex(self) -> String {
         let mut out = String::with_capacity(64);
-        for b in digest {
+        for b in self.finalize() {
             out.push_str(&format!("{b:02x}"));
         }
         out
