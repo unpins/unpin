@@ -476,7 +476,7 @@ pub(crate) fn fetch_binary(
     spec: &Spec,
     target: Option<&str>,
     dir: &Path,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, github::Release), String> {
     let release = fetch_release(ctx, spec)?;
     let asset = match target {
         None => pick_asset(
@@ -522,7 +522,7 @@ pub(crate) fn fetch_binary(
         .into_iter()
         .next()
         .ok_or_else(|| format!("{}: no binary in it", asset.name))?;
-    Ok((bin, release.tag_name))
+    Ok((bin, release))
 }
 
 /// The `<arch>-<os>` of an asset named the catalog's way

@@ -98,7 +98,10 @@ for every one), download it into
 in the current directory.
 .B \-\-target
 .I ARCH\-OS
-reads another platform's build of a release.
+reads another platform's build of a release. A release also offers its
+build recipe, the component
+.BR recipe :
+the package's tree and the flake inputs it was built with.
 .TP
 .B clean
 Remove dangling links and unused version directories from the unpin cache.

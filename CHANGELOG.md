@@ -11,7 +11,8 @@ Versioning](https://semver.org).
   to read a release without installing it.
 - `unpin source [<name>]` lists the source code of everything a program is made
   of. With a component, or `--all`, it downloads it and checks each file against
-  the hash in the program. `--target` reads another platform's build.
+  the hash in the program. `--target` reads another platform's build. A
+  release also offers its build recipe, the component `recipe`.
 - Linux binaries from the catalog can carry their aliases and man pages in a
   squashfs image at the end of the file. `unpin` reads that format as well as
   the ZIP the existing releases use, and reads only the metadata, not the rest

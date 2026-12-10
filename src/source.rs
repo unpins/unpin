@@ -10,15 +10,24 @@
 //! Each file or tree is in the cache as a NAR (Nix's archive format) named by
 //! that hash. A lone file is saved as it is, a tree as `.tar`; nothing is
 //! extracted.
+//!
+//! A release's license file (`<pkg>-<version>-licenses.txt`) adds the build
+//! recipe, the package's tree and its flake inputs, as `recipe` lines:
+//!
+//! ```text
+//! recipe  <name>  <NAR size>  <NAR sha256, hex>  <URL>  <upstream>
+//! ```
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bundle;
 use crate::ctx::Ctx;
+use crate::github;
 use crate::http::HttpClient;
 use crate::install::HashingReader;
 use crate::progress::human_bytes;
@@ -60,6 +69,17 @@ pub fn source(
         .and_then(|m| m.entry(ENTRY))
         .ok_or_else(|| format!("`{pkg}` has no embedded source list"))?;
     let mut parts = parse(&String::from_utf8_lossy(&list.data))?;
+    if let Some((tag, Some(url))) = &subject.release {
+        parts.push(Component {
+            name: "recipe".into(),
+            version: safe(tag),
+            items: recipe(github::download_stream_into(
+                ctx,
+                url,
+                Arc::new(github::NoopSink),
+            )?)?,
+        });
+    }
     if let Some(c) = component {
         if !parts.iter().any(|p| p.name == c) {
             let names = parts.iter().map(|p| p.name.as_str());
@@ -115,6 +135,30 @@ fn parse(list: &str) -> Result<Vec<Component>, String> {
         }
     }
     Ok(out)
+}
+
+/// The `recipe` lines of a license file. They come before its texts, so the
+/// rest is not read.
+fn recipe(file: impl Read) -> Result<Vec<Item>, String> {
+    let bad = || "the release's license file is damaged".to_string();
+    let mut items = Vec::new();
+    for line in io::BufReader::new(file.take(1 << 20)).lines() {
+        let line = line.map_err(|e| format!("license file: {e}"))?;
+        match line.split('\t').collect::<Vec<_>>()[..] {
+            ["recipe", name, size, hash, _, _] => items.push(Item {
+                patch: false,
+                name: safe(name),
+                size: size.parse().map_err(|_| bad())?,
+                hash: unhex(hash).ok_or_else(bad)?,
+            }),
+            _ if !items.is_empty() => break,
+            _ => {}
+        }
+    }
+    if items.is_empty() {
+        return Err("the release's license file has no build recipe".into());
+    }
+    Ok(items)
 }
 
 /// A name that is one plain path component on every system: Windows also
@@ -651,6 +695,21 @@ mod tests {
         assert!(parse(&format!("source\tx\t5\t{h}\n")).is_err());
         // nix-lib writes a lone newline when there is nothing.
         assert!(parse("\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn recipe_lines_are_read_up_to_the_texts() {
+        let h = "ab".repeat(32);
+        let file = format!(
+            "x 1.0: licenses\n\nrecipe\tself\t12\t{h}\turl\tup\nrecipe\tnixpkgs\t7\t{h}\turl\t\n\
+             \nrecipe\tlate\t1\t{h}\turl\tup\n"
+        );
+        let items = recipe(file.as_bytes()).unwrap();
+        let names: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.size)).collect();
+        assert_eq!(names, [("self", 12), ("nixpkgs", 7)]);
+        assert!(recipe(&b"no recipe here\n"[..]).is_err());
+        let bad = format!("recipe\tself\tbig\t{h}\turl\tup\n");
+        assert!(recipe(bad.as_bytes()).is_err());
     }
 
     #[test]
