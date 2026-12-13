@@ -84,7 +84,10 @@
         mkdir -p $out/share/man/man1
         cp ${./unpin.1} $out/share/man/man1/unpin.1
       '';
-      embed = pkgs: drv:
+      # withLinkCapture records the link for the license check where the cc
+      # does not (darwin's nixpkgs Rust); the engine routes already record it.
+      embed = pkgs: drv0:
+        let drv = ulib.withLinkCapture pkgs drv0; in
         ulib.unpinEmbedWrap pkgs {
           primary = "unpin";
           manRoot = unpinManRoot pkgs;
