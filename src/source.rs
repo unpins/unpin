@@ -35,6 +35,8 @@ use crate::sigint;
 
 const CACHE: &str = "https://cache.unpins.org";
 const ENTRY: &str = "unpin/sources";
+/// The component a release's license file adds.
+const RECIPE: &str = "recipe";
 /// In each component's dir: `<sha256 of the NAR>\t<name>` of what was saved.
 const HASHES: &str = ".unpin-hashes";
 
@@ -69,20 +71,28 @@ pub fn source(
         .and_then(|m| m.entry(ENTRY))
         .ok_or_else(|| format!("`{pkg}` has no embedded source list"))?;
     let mut parts = parse(&String::from_utf8_lossy(&list.data))?;
-    if let Some((tag, Some(url))) = &subject.release {
-        parts.push(Component {
-            name: "recipe".into(),
-            version: safe(tag),
-            items: recipe(github::download_stream_into(
-                ctx,
-                url,
-                Arc::new(github::NoopSink),
-            )?)?,
-        });
+    let offered = match &subject.release {
+        Some((tag, Some(url))) => Some((tag, url)),
+        _ => None,
+    };
+    if let Some((tag, url)) = offered.filter(|_| component.is_none_or(|c| c == RECIPE)) {
+        let items =
+            github::download_stream_into(ctx, url, Arc::new(github::NoopSink)).and_then(recipe);
+        match items {
+            Ok(items) => parts.push(Component {
+                name: RECIPE.into(),
+                version: safe(tag),
+                items,
+            }),
+            // The list in the binary is whole without it.
+            Err(e) if component.is_none() && !all => eprintln!("warning: no build recipe: {e}"),
+            Err(e) => return Err(e),
+        }
     }
     if let Some(c) = component {
         if !parts.iter().any(|p| p.name == c) {
             let names = parts.iter().map(|p| p.name.as_str());
+            let names = names.chain(offered.map(|_| RECIPE));
             return Err(bundle::no_component(pkg, c, names));
         }
         parts.retain(|p| p.name == c);
@@ -137,8 +147,8 @@ fn parse(list: &str) -> Result<Vec<Component>, String> {
     Ok(out)
 }
 
-/// The `recipe` lines of a license file. They come before its texts, so the
-/// rest is not read.
+/// The `recipe` lines of a license file. A blank line ends them, before the
+/// texts, so the rest is not read; without it the file was cut short.
 fn recipe(file: impl Read) -> Result<Vec<Item>, String> {
     let bad = || "the release's license file is damaged".to_string();
     let mut items = Vec::new();
@@ -151,14 +161,13 @@ fn recipe(file: impl Read) -> Result<Vec<Item>, String> {
                 size: size.parse().map_err(|_| bad())?,
                 hash: unhex(hash).ok_or_else(bad)?,
             }),
-            _ if !items.is_empty() => break,
+            ["recipe", ..] => return Err(bad()),
+            [""] if !items.is_empty() => return Ok(items),
+            _ if !items.is_empty() => return Err(bad()),
             _ => {}
         }
     }
-    if items.is_empty() {
-        return Err("the release's license file has no build recipe".into());
-    }
-    Ok(items)
+    Err(bad())
 }
 
 /// A name that is one plain path component on every system: Windows also
@@ -282,7 +291,7 @@ fn fetch(
         let part_file = dir.join(format!("{name}.part"));
         sigint::push_cleanup(&part_file);
         let result = sigint::InFlight::enter().and_then(|_flight| {
-            let is_tree = save(stream, item, &root, &part_file)?;
+            let is_tree = save(stream, item, &top_dir(part, &root, &name), &part_file)?;
             // What another program's build left under this name goes.
             let (to, other) = if is_tree {
                 (&tree, &file)
@@ -311,6 +320,16 @@ fn fetch(
         saved += 1;
     }
     Ok(saved)
+}
+
+/// The directory a tar unpacks to. Each tree of a component gets its own: the
+/// recipe is several flakes, every one with a `flake.nix` at its top.
+fn top_dir(part: &Component, root: &str, name: &str) -> String {
+    if part.items.iter().filter(|i| !i.patch).count() > 1 {
+        format!("{root}-{name}")
+    } else {
+        root.to_string()
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -700,16 +719,40 @@ mod tests {
     #[test]
     fn recipe_lines_are_read_up_to_the_texts() {
         let h = "ab".repeat(32);
-        let file = format!(
-            "x 1.0: licenses\n\nrecipe\tself\t12\t{h}\turl\tup\nrecipe\tnixpkgs\t7\t{h}\turl\t\n\
-             \nrecipe\tlate\t1\t{h}\turl\tup\n"
-        );
+        let item = |name: &str, size: &str| format!("recipe\t{name}\t{size}\t{h}\turl\tup\n");
+        let two = item("self", "12") + &item("nixpkgs", "7");
+        let file = format!("x 1.0: licenses\n\n{two}\n{}", item("late", "1"));
         let items = recipe(file.as_bytes()).unwrap();
         let names: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.size)).collect();
         assert_eq!(names, [("self", 12), ("nixpkgs", 7)]);
-        assert!(recipe(&b"no recipe here\n"[..]).is_err());
-        let bad = format!("recipe\tself\tbig\t{h}\turl\tup\n");
-        assert!(recipe(bad.as_bytes()).is_err());
+        for bad in [
+            "no recipe here\n".to_string(),
+            format!("{}\n", item("self", "big")),
+            // Cut short: between two lines, inside one, and inside a field.
+            two.clone(),
+            format!("{two}recipe\tunpins-lib\t5"),
+            format!("{two}reci"),
+        ] {
+            assert!(recipe(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn each_tree_of_a_component_unpacks_apart() {
+        let item = |patch| Item {
+            patch,
+            name: "x".into(),
+            size: 1,
+            hash: [0; 32],
+        };
+        let mut part = Component {
+            name: "recipe".into(),
+            version: "v1".into(),
+            items: vec![item(false), item(true)],
+        };
+        assert_eq!(top_dir(&part, "recipe-v1", "self"), "recipe-v1");
+        part.items.push(item(false));
+        assert_eq!(top_dir(&part, "recipe-v1", "self"), "recipe-v1-self");
     }
 
     #[test]
