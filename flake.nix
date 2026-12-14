@@ -61,7 +61,9 @@
             rev = (nixpkgs.lib.importTOML ./Cargo.toml).dependencies.mandoc-sys.rev;
             hash = cargoLockOutputHashes."mandoc-sys-0.1.0";
           };
-        }];
+        }]
+        # rustc links the stdenv's, which is in no buildInputs.
+        ++ nixpkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.pkgsStatic.libiconv;
         meta.license = nixpkgs.lib.licenses.mit;
       };
 
