@@ -1247,60 +1247,83 @@ pub fn run_foreground(cmd: &mut std::process::Command) -> io::Result<i32> {
 /// Only a seccomp trap (`si_code == SYS_SECCOMP`) is rewritten; any other
 /// SIGSYS gets the default action back and is raised again. `exec` resets the
 /// handler, so the program `unpin` runs is not affected.
+pub use seccomp::trap_seccomp_as_enosys;
+
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )
 ))]
-pub fn trap_seccomp_as_enosys() {
-    // SAFETY: a zeroed `sigaction` is a valid "no flags, empty mask" value;
-    // the handler only touches the `siginfo_t`/`ucontext_t` the kernel passes.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = seccomp_trap_handler as *const () as usize;
-        sa.sa_flags = libc::SA_SIGINFO;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGSYS, &sa, std::ptr::null_mut());
+mod seccomp {
+    pub fn trap_seccomp_as_enosys() {
+        // SAFETY: a zeroed `sigaction` is a valid "no flags, empty mask"
+        // value; the handler only touches the `siginfo_t`/`ucontext_t` the
+        // kernel passes.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGSYS, &sa, std::ptr::null_mut());
+        }
+    }
+
+    extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        // <linux/signal.h>; the libc crate does not export it.
+        const SYS_SECCOMP: libc::c_int = 1;
+        // SAFETY: SA_SIGINFO handler — the kernel passes a valid `siginfo_t`
+        // and the interrupted thread's `ucontext_t`; writing the return
+        // register there is what the trapped syscall returns once the handler
+        // does. Everything called here is async-signal-safe.
+        unsafe {
+            if (*info).si_code != SYS_SECCOMP {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+                return;
+            }
+            let uc = &mut *(ctx as *mut libc::ucontext_t);
+            let enosys = -libc::ENOSYS;
+            #[cfg(target_arch = "aarch64")]
+            {
+                uc.uc_mcontext.regs[0] = i64::from(enosys) as u64;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                uc.uc_mcontext.gregs[libc::REG_RAX as usize] = i64::from(enosys);
+            }
+            #[cfg(target_arch = "arm")]
+            {
+                uc.uc_mcontext.arm_r0 = enosys as libc::c_ulong;
+            }
+            #[cfg(target_arch = "x86")]
+            {
+                // The kernel's i386 `sigcontext`: gs fs es ds edi esi ebp esp
+                // ebx edx ecx eax ..., 32 bits each. musl's `mcontext_t` is
+                // that layout, but the libc crate keeps it opaque.
+                const EAX: usize = 11;
+                const _: () = assert!(size_of::<libc::mcontext_t>() >= (EAX + 1) * 4);
+                let gregs = (&raw mut uc.uc_mcontext).cast::<u32>();
+                gregs.add(EAX).write(enosys as u32);
+            }
+        }
     }
 }
 
 #[cfg(not(all(
     target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )
 )))]
-pub fn trap_seccomp_as_enosys() {}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-extern "C" fn seccomp_trap_handler(
-    sig: libc::c_int,
-    info: *mut libc::siginfo_t,
-    ctx: *mut libc::c_void,
-) {
-    // <linux/signal.h>; the libc crate does not export it.
-    const SYS_SECCOMP: libc::c_int = 1;
-    // SAFETY: SA_SIGINFO handler — the kernel passes a valid `siginfo_t` and
-    // the interrupted thread's `ucontext_t`; writing the return register there
-    // is what the trapped syscall returns once the handler does. Everything
-    // called here is async-signal-safe.
-    unsafe {
-        if (*info).si_code != SYS_SECCOMP {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-            return;
-        }
-        let uc = &mut *(ctx as *mut libc::ucontext_t);
-        let enosys = -i64::from(libc::ENOSYS);
-        #[cfg(target_arch = "aarch64")]
-        {
-            uc.uc_mcontext.regs[0] = enosys as u64;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            uc.uc_mcontext.gregs[libc::REG_RAX as usize] = enosys;
-        }
-    }
+mod seccomp {
+    pub fn trap_seccomp_as_enosys() {}
 }
 
 #[cfg(test)]
@@ -1660,7 +1683,12 @@ mod tests {
     /// handler must turn the trap into `ENOSYS` instead of killing the test.
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "x86"
+        )
     ))]
     #[test]
     fn seccomp_trap_returns_enosys() {
