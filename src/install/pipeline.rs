@@ -458,13 +458,14 @@ pub(super) fn finalize_primary_row(
 /// Download the release asset of `spec` into `dir`, without installing it, and
 /// check it against the release's SHA-256; a release without one is refused.
 /// `target` (`<arch>-<os>`, as in the catalog's asset names) picks another
-/// platform's asset instead of this machine's. Returns the binary and the tag.
+/// platform's asset instead of this machine's. Returns its binaries, the
+/// primary first, and the release.
 pub(crate) fn fetch_binary(
     ctx: &Ctx,
     spec: &Spec,
     target: Option<&str>,
     dir: &Path,
-) -> Result<(PathBuf, github::Release), String> {
+) -> Result<(Vec<PathBuf>, github::Release), String> {
     let release = fetch_release(ctx, spec)?;
     let asset = match target {
         None => pick_asset(&release.assets, spec, false, ctx.verbose)?,
@@ -500,11 +501,11 @@ pub(crate) fn fetch_binary(
         Some(&expected),
         dir,
     )?;
-    let bin = binaries_primary_first(dir, &spec.name)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("{}: no binary in it", asset.name))?;
-    Ok((bin, release))
+    let bins = binaries_primary_first(dir, &spec.name)?;
+    if bins.is_empty() {
+        return Err(format!("{}: no binary in it", asset.name));
+    }
+    Ok((bins, release))
 }
 
 /// The `<arch>-<os>` of an asset named the catalog's way

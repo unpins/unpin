@@ -48,17 +48,15 @@ pub fn license(ctx: &Ctx, pkg: &str, component: Option<&str>) -> Result<(), Stri
     let index = clean(&meta.entry(INDEX).ok_or_else(none)?.data);
     let texts = &meta.entry(TEXTS).ok_or_else(none)?.data;
     let all = parse(&index);
+    if all.is_empty() {
+        return Err(none());
+    }
     let shown: Vec<&Component> = match component {
         None => all.iter().collect(),
         Some(c) => all.iter().filter(|x| x.name == c).collect(),
     };
-    if shown.is_empty() {
-        let names = all.iter().map(|c| c.name);
-        return Err(bundle::no_component(
-            pkg,
-            component.unwrap_or_default(),
-            names,
-        ));
+    if let (true, Some(c)) = (shown.is_empty(), component) {
+        return Err(bundle::no_component(pkg, c, all.iter().map(|c| c.name)));
     }
     // One component alone is shown without what concerns the whole program.
     let notice = notice(&index).filter(|_| component.is_none());

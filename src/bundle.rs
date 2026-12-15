@@ -37,8 +37,12 @@ fn locate(paths: &Paths, pkg: &str) -> Result<Vec<PathBuf>, String> {
 /// The builtin doc verbs (`render::man` / `render::readme`) read embedded pages
 /// through this, in-process.
 pub(crate) fn read_bundle(paths: &Paths, pkg: &str) -> Result<Option<Meta>, String> {
-    for cand in locate(paths, pkg)? {
-        if let Some(m) = meta::read(&cand)? {
+    first_bundle(&locate(paths, pkg)?)
+}
+
+fn first_bundle(cands: &[PathBuf]) -> Result<Option<Meta>, String> {
+    for cand in cands {
+        if let Some(m) = meta::read(cand)? {
             return Ok(Some(m));
         }
     }
@@ -86,14 +90,14 @@ pub(crate) fn resolve(ctx: &Ctx, pkg: &str, target: Option<&str>) -> Result<Subj
     let read = sigint::guarded(
         &dir,
         || {
-            let (bin, release) = install::fetch_binary(ctx, &spec, target, &dir)?;
+            let (bins, release) = install::fetch_binary(ctx, &spec, target, &dir)?;
             eprintln!("{} {}", spec.display(), release.tag_name);
             let notice = release
                 .assets
                 .iter()
                 .find(|a| a.name.ends_with("-licenses.txt"))
                 .map(|a| a.browser_download_url.clone());
-            Ok((meta::read(&bin)?, notice.map(|u| (release.tag_name, u))))
+            Ok((first_bundle(&bins)?, notice.map(|u| (release.tag_name, u))))
         },
         |_| {
             let _ = fs::remove_dir_all(&dir);
