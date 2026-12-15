@@ -131,7 +131,7 @@ pub fn validate_alias(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_windows_reserved(name: &str) -> bool {
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
     let stem = name.split_once('.').map(|(s, _)| s).unwrap_or(name);
     let upper = stem.to_ascii_uppercase();
     matches!(

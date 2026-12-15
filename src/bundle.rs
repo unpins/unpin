@@ -50,9 +50,9 @@ pub(crate) fn read_bundle(paths: &Paths, pkg: &str) -> Result<Option<Meta>, Stri
 pub(crate) struct Subject {
     pub meta: Option<Meta>,
     pub name: String,
-    /// Read from a release: its tag and the URL of its license file, which
-    /// holds the build recipe (releases before the file have none).
-    pub release: Option<(String, Option<String>)>,
+    /// Read from a release that has a license file, which holds the build
+    /// recipe: the release's tag and the file's URL.
+    pub recipe: Option<(String, String)>,
 }
 
 /// The binary at the path `pkg` (one with a `/`, as `./jq`), an installed
@@ -68,7 +68,7 @@ pub(crate) fn resolve(ctx: &Ctx, pkg: &str, target: Option<&str>) -> Result<Subj
         return Ok(Subject {
             meta: meta::read(file)?,
             name: name.into_owned(),
-            release: None,
+            recipe: None,
         });
     }
     let spec = install::parse_spec(pkg)?;
@@ -79,28 +79,31 @@ pub(crate) fn resolve(ctx: &Ctx, pkg: &str, target: Option<&str>) -> Result<Subj
         return Ok(Subject {
             meta: read_bundle(&ctx.paths, pkg)?,
             name: spec.name,
-            release: None,
+            recipe: None,
         });
     }
     let dir = private_temp_dir()?;
-    sigint::push_cleanup(&dir);
-    let read = sigint::InFlight::enter().and_then(|_flight| {
-        let (bin, release) = install::fetch_binary(ctx, &spec, target, &dir)?;
-        eprintln!("{} {}", spec.display(), release.tag_name);
-        let notice = release
-            .assets
-            .iter()
-            .find(|a| a.name.ends_with("-licenses.txt"))
-            .map(|a| a.browser_download_url.clone());
-        Ok((meta::read(&bin)?, (release.tag_name, notice)))
-    });
-    let _ = fs::remove_dir_all(&dir);
-    sigint::pop_cleanup(&dir);
-    let (meta, release) = read?;
+    let read = sigint::guarded(
+        &dir,
+        || {
+            let (bin, release) = install::fetch_binary(ctx, &spec, target, &dir)?;
+            eprintln!("{} {}", spec.display(), release.tag_name);
+            let notice = release
+                .assets
+                .iter()
+                .find(|a| a.name.ends_with("-licenses.txt"))
+                .map(|a| a.browser_download_url.clone());
+            Ok((meta::read(&bin)?, notice.map(|u| (release.tag_name, u))))
+        },
+        |_| {
+            let _ = fs::remove_dir_all(&dir);
+        },
+    );
+    let (meta, recipe) = read?;
     Ok(Subject {
         meta,
         name: spec.name,
-        release: Some(release),
+        recipe,
     })
 }
 

@@ -23,7 +23,7 @@ use linker::{
     walk_binary_candidates,
 };
 pub use pipeline::InstallOptions;
-pub(crate) use pipeline::{HashingReader, fetch_binary, remove_repo};
+pub(crate) use pipeline::{HashingReader, fetch_binary, hex, remove_repo};
 use pipeline::{do_extract, finalize_primary_row, preflight_extract, run_pipeline_v2};
 use prompt::{PromptResult, plain_pick};
 use spec::validate_path_component;
@@ -548,7 +548,7 @@ pub fn link_installed(
         &Ui::Plain,
         spec,
         vdir,
-        &Vec::new(),
+        &[],
         assume_yes,
         crate::aliases::AliasMode::No,
     )?;
@@ -955,13 +955,7 @@ fn info(ctx: &Ctx, input: &str) -> Result<(), String> {
         );
     }
     println!("Status:  not installed");
-    match pick_asset(
-        &release.assets,
-        &spec.name,
-        &spec.display(),
-        false,
-        ctx.verbose,
-    ) {
+    match pick_asset(&release.assets, &spec, false, ctx.verbose) {
         Ok(a) => println!("Asset:   {}", a.name),
         Err(e) => println!("Asset:   (unresolved: {e})"),
     }
@@ -1213,10 +1207,8 @@ pub fn run(
         let ui = Ui::Live(reporter.clone());
         let asset_size = job.asset.as_ref().map(|a| a.size).unwrap_or(0);
         let primary = reporter.start_download(0, prefix, asset_size);
-        let sinks = pipeline::DlSinks {
-            primary: primary.clone(),
-        };
-        let result = do_extract(ctx, &job, &ui, &sinks);
+        let sink: std::sync::Arc<dyn crate::github::ByteSink> = primary.clone();
+        let result = do_extract(ctx, &job, &ui, &sink);
         finalize_primary_row(&reporter, 0, primary, &result);
         handle.finish();
         result?;

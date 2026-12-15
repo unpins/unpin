@@ -80,9 +80,12 @@ pub struct ResolutionData {
     /// Full candidate list for the `AssetPicker` prompt. Empty otherwise.
     pub candidates: Vec<Asset>,
     pub expected_sha256: Option<String>,
-    /// `true` when the release has no `.sha256` sidecar for the chosen
-    /// primary asset. With `--yes` the dispatcher prints a warning and
-    /// proceeds; without it, the dispatcher converts this into a
-    /// `MissingChecksum` prompt.
-    pub primary_checksum_missing: bool,
+}
+
+impl ResolutionData {
+    /// The release has no `.sha256` sidecar for the chosen asset: the
+    /// dispatcher asks, or with `--yes` warns and proceeds.
+    pub fn checksum_missing(&self) -> bool {
+        self.asset.is_some() && self.expected_sha256.is_none()
+    }
 }

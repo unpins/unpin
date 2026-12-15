@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// What the interrupt handler cleans up on the way out.
 enum Cleanup {
     /// A `.part` extraction dir or download file, removed.
-    Dir(PathBuf),
+    Path(PathBuf),
     /// A lock this process holds, released by dropping it.
     Lock { id: u64, _lock: Box<dyn Send> },
 }
@@ -72,8 +72,8 @@ pub fn install() {
         // Dirs before locks: releasing a lock hands the repo to the next
         // process, which must not find our `.part` or have it removed.
         for c in &state.entries {
-            if let Cleanup::Dir(p) = c
-                && !remove_dir_patiently(p)
+            if let Cleanup::Path(p) = c
+                && !remove_patiently(p)
             {
                 eprintln!(
                     "unpin: left {}; the next install or 'unpin clean' removes it",
@@ -99,7 +99,7 @@ pub fn foreground<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Retries for a while: Defender or the indexer can hold a new file briefly.
-fn remove_dir_patiently(p: &Path) -> bool {
+fn remove_patiently(p: &Path) -> bool {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         let removed = if p.is_dir() {
@@ -156,17 +156,31 @@ impl Drop for InFlight {
     }
 }
 
-/// Register a `.part` dir or file to remove if interrupted.
-pub fn push_cleanup(path: &Path) {
-    lock_cleanup()
-        .entries
-        .push(Cleanup::Dir(path.to_path_buf()));
+/// Run `f` on `path`, a `.part` dir or file an interrupt removes: the
+/// handler waits for `f` before removing it. `after` runs while `path` is
+/// still registered, so an interrupt never finds it unregistered and left.
+pub fn guarded<T>(
+    path: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+    after: impl FnOnce(&Result<T, String>),
+) -> Result<T, String> {
+    push_cleanup(path);
+    let result = InFlight::enter().and_then(|_flight| f());
+    after(&result);
+    pop_cleanup(path);
+    result
 }
 
-pub fn pop_cleanup(path: &Path) {
+fn push_cleanup(path: &Path) {
     lock_cleanup()
         .entries
-        .retain(|c| !matches!(c, Cleanup::Dir(p) if p == path));
+        .push(Cleanup::Path(path.to_path_buf()));
+}
+
+fn pop_cleanup(path: &Path) {
+    lock_cleanup()
+        .entries
+        .retain(|c| !matches!(c, Cleanup::Path(p) if p == path));
 }
 
 /// A lock kept here, so that an interrupt can release it after every dir;
@@ -213,7 +227,7 @@ mod tests {
         .join();
 
         let p = PathBuf::from("unpin-poison-test.part");
-        let registered = |c: &Cleanup| matches!(c, Cleanup::Dir(d) if *d == p);
+        let registered = |c: &Cleanup| matches!(c, Cleanup::Path(d) if *d == p);
         push_cleanup(&p);
         assert!(lock_cleanup().entries.iter().any(registered));
         pop_cleanup(&p);

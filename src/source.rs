@@ -28,8 +28,7 @@ use std::sync::Arc;
 use crate::bundle;
 use crate::ctx::Ctx;
 use crate::github;
-use crate::http::HttpClient;
-use crate::install::HashingReader;
+use crate::install::{HashingReader, hex};
 use crate::progress::human_bytes;
 use crate::sigint;
 
@@ -71,10 +70,7 @@ pub fn source(
         .and_then(|m| m.entry(ENTRY))
         .ok_or_else(|| format!("`{pkg}` has no embedded source list"))?;
     let mut parts = parse(&String::from_utf8_lossy(&list.data))?;
-    let offered = match &subject.release {
-        Some((tag, Some(url))) => Some((tag, url)),
-        _ => None,
-    };
+    let offered = subject.recipe.as_ref();
     if let Some((tag, url)) = offered.filter(|_| component.is_none_or(|c| c == RECIPE)) {
         let items =
             github::download_stream_into(ctx, url, Arc::new(github::NoopSink)).and_then(recipe);
@@ -108,7 +104,7 @@ pub fn source(
     let mut missing = Vec::new();
     let mut saved = 0;
     for part in &parts {
-        saved += fetch(&*ctx.http, part, &dest, &mut missing)?;
+        saved += fetch(ctx, part, &dest, &mut missing)?;
     }
     if saved > 0 {
         println!("saved in {}", dest.display());
@@ -134,12 +130,8 @@ fn parse(list: &str) -> Result<Vec<Component>, String> {
                 items: Vec::new(),
             }),
             [kind @ ("source" | "patch" | "crates"), name, size, hash] => {
-                out.last_mut().ok_or_else(bad)?.items.push(Item {
-                    patch: kind == "patch",
-                    name: safe(name),
-                    size: size.parse().map_err(|_| bad())?,
-                    hash: unhex(hash).ok_or_else(bad)?,
-                })
+                let item = item(kind == "patch", name, size, hash).ok_or_else(bad)?;
+                out.last_mut().ok_or_else(bad)?.items.push(item)
             }
             _ => return Err(bad()),
         }
@@ -155,12 +147,9 @@ fn recipe(file: impl Read) -> Result<Vec<Item>, String> {
     for line in io::BufReader::new(file.take(1 << 20)).lines() {
         let line = line.map_err(|e| format!("license file: {e}"))?;
         match line.split('\t').collect::<Vec<_>>()[..] {
-            ["recipe", name, size, hash, _, _] => items.push(Item {
-                patch: false,
-                name: safe(name),
-                size: size.parse().map_err(|_| bad())?,
-                hash: unhex(hash).ok_or_else(bad)?,
-            }),
+            ["recipe", name, size, hash, _, _] => {
+                items.push(item(false, name, size, hash).ok_or_else(bad)?)
+            }
             ["recipe", ..] => return Err(bad()),
             [""] if !items.is_empty() => return Ok(items),
             _ if !items.is_empty() => return Err(bad()),
@@ -168,6 +157,15 @@ fn recipe(file: impl Read) -> Result<Vec<Item>, String> {
         }
     }
     Err(bad())
+}
+
+fn item(patch: bool, name: &str, size: &str, hash: &str) -> Option<Item> {
+    Some(Item {
+        patch,
+        name: safe(name),
+        size: size.parse().ok()?,
+        hash: unhex(hash)?,
+    })
 }
 
 /// A name that is one plain path component on every system: Windows also
@@ -180,12 +178,7 @@ fn safe(s: &str) -> String {
             _ => '_',
         })
         .collect();
-    let stem = s.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    if s.is_empty() || s.starts_with('.') || device {
+    if s.is_empty() || s.starts_with('.') || crate::aliases::is_windows_reserved(&s) {
         s.insert(0, '_');
     }
     if s.ends_with('.') {
@@ -243,7 +236,7 @@ fn listing(parts: &[Component], pkg: &str) -> String {
 /// complete when it got its name. One the cache lacks goes in `missing`; any
 /// other failure stops.
 fn fetch(
-    http: &dyn HttpClient,
+    ctx: &Ctx,
     part: &Component,
     dest: &Path,
     missing: &mut Vec<String>,
@@ -278,7 +271,11 @@ fn fetch(
         }
         println!("{root}/{name}  {}", human_bytes(item.size));
         let url = format!("{CACHE}/nar/{}.nar.zst", nix32(&item.hash));
-        let stream = match http.get_streaming(&url, &[]) {
+        if ctx.verbose {
+            eprintln!("  GET {url}");
+        }
+        let headers = [("User-Agent", github::USER_AGENT)];
+        let stream = match ctx.http.get_streaming(&url, &headers) {
             Ok(s) if s.status() == 404 => {
                 missing.push(format!("{root}/{name}"));
                 continue;
@@ -289,33 +286,38 @@ fn fetch(
         };
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let part_file = dir.join(format!("{name}.part"));
-        sigint::push_cleanup(&part_file);
-        let result = sigint::InFlight::enter().and_then(|_flight| {
-            let is_tree = save(stream, item, &top_dir(part, &root, &name), &part_file)?;
-            // What another program's build left under this name goes.
-            let (to, other) = if is_tree {
-                (&tree, &file)
-            } else {
-                (&file, &tree)
-            };
-            let _ = fs::remove_file(other);
-            fs::rename(&part_file, to).map_err(|e| e.to_string())?;
-            let tail = format!("\t{name}");
-            known =
-                known
+        let result = sigint::guarded(
+            &part_file,
+            || {
+                let is_tree = save(stream, item, &top_dir(part, &root, &name), &part_file)?;
+                // What another program's build left under this name goes.
+                let (to, other) = if is_tree {
+                    (&tree, &file)
+                } else {
+                    (&file, &tree)
+                };
+                let _ = fs::remove_file(other);
+                fs::rename(&part_file, to).map_err(|e| e.to_string())?;
+                let tail = format!("\t{name}");
+                known = known
                     .lines()
                     .filter(|l| !l.ends_with(&tail))
-                    .fold(String::new(), |mut k, l| {
-                        let _ = writeln!(k, "{l}");
-                        k
-                    });
-            let _ = writeln!(known, "{line}");
-            fs::write(&hashes, &known).map_err(|e| format!("{}: {e}", hashes.display()))
-        });
-        if result.is_err() {
-            let _ = fs::remove_file(&part_file);
-        }
-        sigint::pop_cleanup(&part_file);
+                    .map(|l| {
+                        format!(
+                            "{l}
+"
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(known, "{line}");
+                fs::write(&hashes, &known).map_err(|e| format!("{}: {e}", hashes.display()))
+            },
+            |result| {
+                if result.is_err() {
+                    let _ = fs::remove_file(&part_file);
+                }
+            },
+        );
         result.map_err(|e| format!("{root}/{name}: {e}"))?;
         saved += 1;
     }
@@ -330,13 +332,6 @@ fn top_dir(part: &Component, root: &str, name: &str) -> String {
     } else {
         root.to_string()
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Decompress the NAR of `item` into `to`. Returns whether it was a tree.

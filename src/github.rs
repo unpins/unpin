@@ -35,7 +35,7 @@ impl ByteSink for NoopSink {
     }
 }
 
-const USER_AGENT: &str = concat!("unpin/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("unpin/", env!("CARGO_PKG_VERSION"));
 
 #[derive(DeJson, Debug, Clone)]
 pub struct Release {

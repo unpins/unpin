@@ -310,7 +310,7 @@ pub fn link_all_executables(
     ui: &Ui,
     spec: &Spec,
     vdir: &Path,
-    known: &KnownAliases,
+    known: &[(PathBuf, Vec<String>)],
     assume_yes: bool,
     alias_mode: AliasMode,
 ) -> Result<LinkSummary, String> {
@@ -811,7 +811,7 @@ mod tests {
         };
 
         let v1 = mk_vdir("v1", &["foo", "bar"]);
-        link_all_executables(&paths, &ui, &spec, &v1, &vec![], true, AliasMode::No).unwrap();
+        link_all_executables(&paths, &ui, &spec, &v1, &[], true, AliasMode::No).unwrap();
         assert!(bin.join("foo").exists() && bin.join("bar").exists());
         assert!(
             platform::read_link(&bin.join("foo"))
@@ -821,7 +821,7 @@ mod tests {
 
         let v2 = mk_vdir("v2", &["foo"]);
         let summary =
-            link_all_executables(&paths, &ui, &spec, &v2, &vec![], true, AliasMode::No).unwrap();
+            link_all_executables(&paths, &ui, &spec, &v2, &[], true, AliasMode::No).unwrap();
 
         // foo repointed to v2, no v1 link survives, bar (dropped) removed.
         let foo_target = platform::read_link(&bin.join("foo")).unwrap();
@@ -908,7 +908,7 @@ mod tests {
         };
         let vdir = mk_vdir(CATALOG_OWNER, "unpin-search");
         let summary =
-            link_all_executables(&paths, &ui, &verb, &vdir, &vec![], true, AliasMode::No).unwrap();
+            link_all_executables(&paths, &ui, &verb, &vdir, &[], true, AliasMode::No).unwrap();
         assert!(
             !bin.join("search").exists(),
             "helper verb must not link on PATH"
@@ -928,7 +928,7 @@ mod tests {
             version: None,
         };
         let fvdir = mk_vdir("someone", "unpin-search");
-        link_all_executables(&paths, &ui, &foreign, &fvdir, &vec![], true, AliasMode::No).unwrap();
+        link_all_executables(&paths, &ui, &foreign, &fvdir, &[], true, AliasMode::No).unwrap();
         assert!(
             bin.join("search").exists(),
             "foreign unpin-* should link normally"

@@ -217,16 +217,15 @@ fn apply_toolchain_preference<'a>(candidates: Vec<&'a Asset>, prefer: &[&str]) -
 
 pub fn pick_asset<'a>(
     assets: &'a [Asset],
-    repo_name: &str,
-    pkg: &str,
+    spec: &super::spec::Spec,
     force_pick: bool,
     verbose: bool,
 ) -> Result<&'a Asset, String> {
-    let candidates = narrow_assets(assets, repo_name, force_pick, verbose)?;
+    let candidates = narrow_assets(assets, &spec.name, force_pick, verbose)?;
     if !force_pick && candidates.len() == 1 {
         return Ok(candidates[0]);
     }
-    prompt_pick(pkg, &candidates)
+    prompt_pick(&spec.display(), &candidates)
 }
 
 /// One menu line for an asset: name, plus the GitHub-reported size when known.

@@ -144,12 +144,11 @@ pub(super) fn remove_part(part: &Path) -> Result<(), String> {
     if !part.is_dir() {
         return Ok(());
     }
-    crate::sigint::push_cleanup(part);
-    let result = crate::sigint::InFlight::enter().and_then(|_flight| {
-        remove_tree(part).map_err(|e| format!("remove {}: {e}", part.display()))
-    });
-    crate::sigint::pop_cleanup(part);
-    result
+    crate::sigint::guarded(
+        part,
+        || remove_tree(part).map_err(|e| format!("remove {}: {e}", part.display())),
+        |_| (),
+    )
 }
 
 /// `fs::remove_dir_all` that stops once an interrupt cancels it.
@@ -244,14 +243,7 @@ pub fn preflight_extract(
             _lock: None,
         });
     }
-    let asset = pick_asset(
-        &release.assets,
-        &spec.name,
-        &spec.display(),
-        pick,
-        ctx.verbose,
-    )?
-    .clone();
+    let asset = pick_asset(&release.assets, &spec, pick, ctx.verbose)?.clone();
     // Resolve checksums (network fetch + the missing-checksum y/n prompt)
     // BEFORE acquiring the repo lock. resolve_checksum_for may block on a
     // prompt; holding the cross-process lock across it would make a parallel
@@ -280,15 +272,10 @@ pub fn preflight_extract(
     })
 }
 
-/// Byte counters for the download leg of one extract.
-pub struct DlSinks {
-    pub primary: Arc<dyn ByteSink>,
-}
-
 /// Orchestrate one ExtractJob: download+extract the asset into the `.part`
 /// staging tree.
 ///
-/// The **primary** row is left
+/// The package's row is left
 /// in its download state; the caller decides its final glyph (the pipeline
 /// morphs it through Linking → Installed; the single-package `run` path calls
 /// `Reporter::done_*` / `download_failed`).
@@ -302,23 +289,24 @@ pub fn do_extract(
     ctx: &Ctx,
     job: &ExtractJob,
     ui: &Ui,
-    sinks: &DlSinks,
+    sink: &Arc<dyn ByteSink>,
 ) -> Result<KnownAliases, String> {
     let Some(primary_asset) = job.asset.as_ref() else {
         return Ok(Vec::new()); // cached
     };
     let rdir = ctx.paths.repo_dir(&job.spec.owner, &job.spec.name);
     fs::create_dir_all(&rdir).map_err(|e| format!("mkdir {}: {e}", rdir.display()))?;
-    crate::sigint::push_cleanup(&job.extract_dir);
-    let result = crate::sigint::InFlight::enter()
-        .and_then(|_flight| extract_and_publish(job, primary_asset, ctx, ui, sinks));
-    if result.is_err() {
-        let _ = remove_part(&job.extract_dir);
-    }
-    // Even on failure: the caller then releases the lock, and another process
-    // may reuse this `.part`.
-    crate::sigint::pop_cleanup(&job.extract_dir);
-    result
+    crate::sigint::guarded(
+        &job.extract_dir,
+        || extract_and_publish(job, primary_asset, ctx, ui, sink),
+        |result| {
+            // The caller then releases the lock, and another process may
+            // reuse this `.part`.
+            if result.is_err() {
+                let _ = remove_part(&job.extract_dir);
+            }
+        },
+    )
 }
 
 /// Download and extract into `.part`, then rename it to the vdir.
@@ -327,14 +315,14 @@ fn extract_and_publish(
     primary_asset: &Asset,
     ctx: &Ctx,
     ui: &Ui,
-    sinks: &DlSinks,
+    sink: &Arc<dyn ByteSink>,
 ) -> Result<KnownAliases, String> {
     let repo = job.spec.repo();
     let result = download_extract_verify(
         ctx,
         ui,
         &repo,
-        &sinks.primary,
+        sink,
         primary_asset,
         job.expected_sha256.as_deref(),
         &job.extract_dir,
@@ -479,13 +467,7 @@ pub(crate) fn fetch_binary(
 ) -> Result<(PathBuf, github::Release), String> {
     let release = fetch_release(ctx, spec)?;
     let asset = match target {
-        None => pick_asset(
-            &release.assets,
-            &spec.name,
-            &spec.display(),
-            false,
-            ctx.verbose,
-        )?,
+        None => pick_asset(&release.assets, spec, false, ctx.verbose)?,
         Some(t) => target_asset(&release.assets, t).ok_or_else(|| {
             let have: Vec<&str> = release
                 .assets
@@ -546,6 +528,15 @@ fn target_asset<'a>(assets: &'a [Asset], target: &str) -> Option<&'a Asset> {
         .find(|a| asset_target(&a.name.to_ascii_lowercase()) == Some(&t[..]))
 }
 
+pub(crate) fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter()
+        .fold(String::with_capacity(2 * b.len()), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
 /// A reader that hashes what goes through it, and stops once interrupted.
 pub(crate) struct HashingReader<R> {
     inner: R,
@@ -564,11 +555,7 @@ impl<R: io::Read> HashingReader<R> {
         self.hasher.finalize().into()
     }
     fn finalize_hex(self) -> String {
-        let mut out = String::with_capacity(64);
-        for b in self.finalize() {
-            out.push_str(&format!("{b:02x}"));
-        }
-        out
+        hex(&self.finalize())
     }
 }
 impl<R: io::Read> io::Read for HashingReader<R> {
@@ -721,17 +708,13 @@ pub fn run_pipeline_v2(
                     // `owner/repo`), so the row grows the tag once instead of
                     // swapping wholesale to another name and back — which read as
                     // the line flickering.
-                    let sinks = if let Some(asset) = job.asset.as_ref() {
+                    let sink: Arc<dyn ByteSink> = if let Some(asset) = job.asset.as_ref() {
                         let prefix = job.spec.with_tag(&job.release.tag_name);
-                        let primary: Arc<dyn ByteSink> =
-                            reporter.start_download(idx, prefix, asset.size);
-                        DlSinks { primary }
+                        reporter.start_download(idx, prefix, asset.size)
                     } else {
-                        DlSinks {
-                            primary: Arc::new(github::NoopSink),
-                        }
+                        Arc::new(github::NoopSink)
                     };
-                    let result = do_extract(ctx, &job, &ui, &sinks);
+                    let result = do_extract(ctx, &job, &ui, &sink);
                     let _ = extract_done_tx.send((idx, job, result));
                 }
             });
@@ -847,7 +830,7 @@ fn link_on_main(
     idx: usize,
     ui: &Ui,
     job: ExtractJob,
-    known: &KnownAliases,
+    known: &[(PathBuf, Vec<String>)],
     errors: &mut Vec<String>,
 ) {
     // Keep the row's identity and the resolved version together for the rest of
@@ -951,7 +934,6 @@ fn preflight_resolve(
             asset: None,
             candidates,
             expected_sha256: None,
-            primary_checksum_missing: false,
         };
         return Ok(PrepareOutcome::NeedsPrompt(
             PromptKind::AssetPicker,
@@ -960,20 +942,18 @@ fn preflight_resolve(
     }
 
     let asset = candidates_ref[0].clone();
-    let (expected_sha256, primary_checksum_missing) =
-        match find_checksum_url(&release.assets, &asset.name) {
-            Some(url) => (Some(fetch_expected_sha256(ctx, &url)?), false),
-            None => (None, true),
-        };
+    let expected_sha256 = match find_checksum_url(&release.assets, &asset.name) {
+        Some(url) => Some(fetch_expected_sha256(ctx, &url)?),
+        None => None,
+    };
     let data = ResolutionData {
         release,
         asset: Some(asset),
         candidates: Vec::new(),
         expected_sha256,
-        primary_checksum_missing,
     };
 
-    if primary_checksum_missing {
+    if data.checksum_missing() {
         Ok(PrepareOutcome::NeedsPrompt(
             PromptKind::MissingChecksum,
             Box::new(data),
@@ -1066,13 +1046,11 @@ fn finalize_resolution(
                     let chosen = data.candidates[chosen_idx].clone();
                     // Re-fetch checksums for the chosen asset (the parallel
                     // pass deferred this because the asset was unknown).
-                    let (expected, primary_missing) =
+                    data.expected_sha256 =
                         match find_checksum_url(&data.release.assets, &chosen.name) {
-                            Some(url) => (Some(fetch_expected_sha256(ctx, &url)?), false),
-                            None => (None, true),
+                            Some(url) => Some(fetch_expected_sha256(ctx, &url)?),
+                            None => None,
                         };
-                    data.expected_sha256 = expected;
-                    data.primary_checksum_missing = primary_missing;
                     data.asset = Some(chosen);
                 }
                 PromptKind::MissingChecksum => {}
@@ -1080,7 +1058,7 @@ fn finalize_resolution(
 
             // Cascade: handle missing-checksum prompts now (possibly fresh
             // from the picker resolution).
-            if data.primary_checksum_missing {
+            if data.checksum_missing() {
                 match resolve_missing_checksum_prompt(
                     ui,
                     &spec.display(),
@@ -1095,7 +1073,6 @@ fn finalize_resolution(
                         return Ok(Resolved::Skipped("missing checksum skipped".into()));
                     }
                 }
-                data.primary_checksum_missing = false;
             }
             match check_replace_active(&ctx.paths, spec, &data.release.tag_name, mode, opts, ui) {
                 ReplaceDecision::Proceed => {}
