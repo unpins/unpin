@@ -11,20 +11,12 @@
     # Built on the catalog's one nixpkgs pin, not a channel of its own: the
     # release notes report this input as the base the binary was built on.
     nixpkgs.follows = "unpins-lib/nixpkgs";
-    # rustup-distributed toolchain, for the darwin builds below (Linux and
-    # Windows get theirs from nix-lib's mkEngineRust). Same rule as nixpkgs
-    # above: the catalog's one pin, so this binary and cfonts are built by the
-    # same rustc.
-    rust-overlay.follows = "unpins-lib/rust-overlay";
   };
 
-  outputs = { self, nixpkgs, unpins-lib, rust-overlay }:
+  outputs = { self, nixpkgs, unpins-lib }:
     let
       ulib = unpins-lib.lib;
-      nixpkgsFor = ulib.forAllNative (system: import nixpkgs {
-        inherit system;
-        overlays = [ rust-overlay.overlays.default ];
-      });
+      nixpkgsFor = ulib.forAllNative (system: import nixpkgs { inherit system; });
 
       version = (nixpkgs.lib.importTOML ./Cargo.toml).package.version;
 
@@ -67,10 +59,11 @@
         meta.license = nixpkgs.lib.licenses.mit;
       };
 
-      mkUnpin = pkgs: { rustPlatform, env ? {}, auditable ? true }:
+      mkUnpin = pkgs: { rustPlatform, env ? {} }:
         (rustPlatform.buildRustPackage ({
           pname = "unpin";
-          inherit version src auditable env;
+          inherit version src env;
+          auditable = true;
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = cargoLockOutputHashes;
