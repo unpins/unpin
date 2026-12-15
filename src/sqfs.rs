@@ -449,7 +449,13 @@ pub fn walk<R: Read + Seek>(
         if depth > MAX_DEPTH {
             return Err("squashfs: directory nesting too deep".into());
         }
-        if let &Node::Dir { block, offset, .. } = dir
+        // An empty directory has no listing: its position is the next one's.
+        if let &Node::Dir {
+            block,
+            offset,
+            size,
+        } = dir
+            && size > 3
             && !w.seen.insert((block, offset))
         {
             return Err("squashfs: directory listed twice".into());
@@ -592,6 +598,28 @@ mod tests {
         ));
         let err = walk(&mut img, &dir, 8192).unwrap_err();
         assert!(err.contains("listed twice"), "got: {err}");
+    }
+
+    #[test]
+    fn walk_accepts_empty_directories() {
+        use backhand::compression::Compressor;
+        use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};
+        let h = NodeHeader::new(0o755, 0, 0, 1);
+        let mut fs = FilesystemWriter::default();
+        fs.set_compressor(FilesystemCompressor::new(Compressor::Zstd, None).unwrap());
+        for d in ["unpin/a", "unpin/b", "unpin/c"] {
+            fs.push_dir_all(d, h).unwrap();
+        }
+        fs.push_file(Cursor::new(b"x".to_vec()), "unpin/b/f", h)
+            .unwrap();
+        let mut out = Cursor::new(Vec::new());
+        fs.write(&mut out).unwrap();
+        let img = out.into_inner();
+        let mut img = Image::open(Cursor::new(&img), 0, img.len() as u64).unwrap();
+        let dir = img.lookup("unpin").unwrap().unwrap();
+        let found = walk(&mut img, &dir, 8192).unwrap();
+        let names: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["b/f"]);
     }
 
     #[test]
